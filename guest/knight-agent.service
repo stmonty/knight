@@ -1,0 +1,14 @@
+[Unit]
+Description=Knight rollout command agent
+After=local-fs.target
+
+[Service]
+Type=simple
+User=nobody
+WorkingDirectory=/workspace
+Environment=HOME=/workspace
+ExecStart=/usr/bin/python3 -IB /usr/local/lib/knight/agent.py
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,29 @@
+[package]
+name = "knight"
+version = "0.0.1"
+edition = "2024"
+default-run = "knight"
+rust-version = "1.95"
+description = "A Linux sandbox for asynchronous reinforcement learning rollouts"
+license = "Apache-2.0"
+readme = "README.md"
+documentation = "https://docs.rs/knight"
+keywords = ["sandbox", "machine-learning", "rollouts"]
+categories = ["command-line-utilities", "virtualization"]
+include = [
+    "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE", "/src/**/*.rs", "/tests/queue.rs",
+    "/guest/agent.py", "/guest/knight-agent.service", "/python/knight.py", "/python/pyproject.toml",
+]
+
+[dependencies]
+libc = "0.2"
+axum = "0.8"
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "time", "sync"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
