@@ -38,8 +38,15 @@ async def benchmark(args, directory):
     async def attempt(index):
         box = await timed("create", client.create(image, f"sample-{index}", capacity_timeout=args.capacity_timeout))
         try:
+            for key, ms in (("admission", box.admission_ms), ("boot", box.boot_ms)):
+                if ms is not None:
+                    times.setdefault(key, []).append(ms / 1000)
             for step in range(args.steps):
                 result = await timed("exec", box.exec(str(step), ["true"]))
+                for name, ms in (result.docker_timing or {}).items():
+                    times.setdefault(name.removesuffix("_ms"), []).append(ms / 1000)
+                if result.guest_elapsed_ms is not None:
+                    times.setdefault("guest_process", []).append(result.guest_elapsed_ms / 1000)
                 if result.exit_code:
                     raise RuntimeError(result)
         finally:
@@ -49,7 +56,7 @@ async def benchmark(args, directory):
         line = (await asyncio.wait_for(daemon.stderr.readline(), 10)).decode().strip()
         if not line.startswith("Knight listening on "):
             raise RuntimeError(line)
-        client = Client(line.split()[-1])
+        client = Client(line.split()[-1], transport=args.transport)
         capacity = (await client._request("GET", "/capabilities"))["capacity"]
         if min(args.concurrency, args.attempts) > capacity and args.capacity_timeout == 0:
             raise ValueError(f"host has {capacity} slots; set --capacity-timeout to benchmark admission waits")
@@ -63,7 +70,7 @@ async def benchmark(args, directory):
                 if isinstance(result, BaseException):
                     raise result
         elapsed = time.perf_counter() - start
-        return {"image_id": image, "attempts": args.attempts, "steps_per_attempt": args.steps,
+        return {"transport": args.transport, "image_id": image, "attempts": args.attempts, "steps_per_attempt": args.steps,
                 "concurrency": args.concurrency, "capacity": capacity, "capacity_timeout": args.capacity_timeout,
                 "elapsed_s": round(elapsed, 3),
                 "steps_per_s_including_lifecycle": round(len(times["exec"]) / elapsed, 2),
@@ -88,6 +95,7 @@ async def benchmark(args, directory):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=ROOT / "target/debug/knight")
+    parser.add_argument("--transport", choices=("stdlib", "native"), default="stdlib")
     parser.add_argument("--image", default="python:3.12-slim")
     parser.add_argument("--attempts", type=int, default=16)
     parser.add_argument("--steps", type=int, default=5)

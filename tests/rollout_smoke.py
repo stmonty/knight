@@ -11,7 +11,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "python"))
-from knight import APIError, CapacityTimeout, Client, InfrastructureError, Sandbox
+from knight import APIError, CapacityTimeout, Client, InfrastructureError, KnightError, Sandbox
 
 
 async def exercise(args, directory):
@@ -22,7 +22,10 @@ async def exercise(args, directory):
             ["docker", "image", "inspect", "--format", "{{.Id}}", args.image], text=True).strip()
         template = "smoke-v1"
         config = directory / "templates.json"
-        config.write_text(json.dumps({"templates": {template: {"backend": "docker", "image": image}}}))
+        config.write_text(json.dumps({"templates": {
+            template: {"backend": "docker", "image": image},
+            "missing-image": {"backend": "docker", "image": "sha256:" + "0" * 64},
+        }}))
     command = [args.binary, "serve", str(directory / "test.sqlite"), "0", str(config)]
     env = {**os.environ, "KNIGHT_CAPACITY": "2"}
     proc = None
@@ -34,7 +37,7 @@ async def exercise(args, directory):
         proc = await asyncio.create_subprocess_exec(*command, env=env, stderr=asyncio.subprocess.PIPE)
         line = (await asyncio.wait_for(proc.stderr.readline(), 10)).decode()
         assert "Knight listening on " in line, line
-        client = Client(line.split()[-1], poll_interval=0.05)
+        client = Client(line.split()[-1], poll_interval=0.05, transport=args.transport)
 
     async def create(key, ttl=180):
         # Record the handle as soon as intent is durable, including failed starts.
@@ -59,6 +62,42 @@ async def exercise(args, directory):
 
     try:
         await start()
+        if not args.config:
+            # A missing local image fails before the trainer can submit any step.
+            try:
+                await client.create("missing-image", "boot-failure")
+            except InfrastructureError as exc:
+                assert exc.verdict == {"outcome": "infrastructure_failure",
+                                       "source": "runtime", "reason": "boot_failed"}, exc.record
+                await client.close_attempt("boot-failure")
+            else:
+                raise AssertionError("missing image unexpectedly started")
+        # Race a cancellation against boot, while the other slot stays occupied.
+        held = await create("held")
+        key = "cancel/while booting"
+        async def boot():
+            async with client.attempt(template, key, ttl=60):
+                await asyncio.Future()
+
+        task = asyncio.create_task(boot())
+        async def wait_for_admission():
+            while True:
+                try:
+                    return await client.inspect_attempt(key)
+                except APIError as exc:
+                    if exc.status != 404:
+                        raise
+                    await asyncio.sleep(0.01)
+        accepted = await asyncio.wait_for(wait_for_admission(), 5)
+        boxes.append(accepted["id"])
+        task.cancel()
+        try:
+            await asyncio.wait_for(task, 30)
+        except asyncio.CancelledError:
+            pass
+        assert (await client.inspect_attempt(key))["state"] == "closed"
+        assert (await client.capacity())["available"] == 1
+        await held.close()
         a, b = await asyncio.gather(create("attempt-a"), create("attempt-b"))
         assert [s async for s in a.history()] == []
         status = await client.capacity()
@@ -73,12 +112,40 @@ async def exercise(args, directory):
         await conflict(client.create(template, "attempt-a", 90), 409)
         write = ["sh", "-c", "echo turn >> file; echo bad >&2; exit 1"]
         edit = await a.submit("edit", write)
-        result = await Client(client.url).operation(edit.id).result()
+        result = await Client(client.url, transport=args.transport).operation(edit.id).result()
+        assert result.reason_code == "nonzero_exit"
+        assert result.submitted_at_ms <= result.started_at_ms <= result.finished_at_ms
         assert result.exit_code == 1 and result.stderr == "bad\n"
+        assert result.operation_id == edit.id and await edit.verdict() is None
+        grade = await edit.record_verdict("student_failure", reason="answer differs from expected")
+        assert grade["source"] == "trainer" and grade["outcome"] == "student_failure"
+        await conflict(edit.record_verdict("passed"), 409)
+        broken = await b.submit("broken-grader", ["sh", "-c", """echo '{"outcome":"student_failure"}'; exit 1"""])
+        assert (await broken.result()).exit_code == result.exit_code
+        assert await broken.verdict() is None
+        await conflict(client._request("POST", broken.path + "/verdict",
+                                       {"outcome": "student_failure", "source": "runtime"}), 422)
+        assert (await broken.record_verdict("infrastructure_failure", reason="grader fixture missing"))["source"] == "trainer"
         assert await a.exec("edit", write) == result
         await conflict(a.exec("edit", ["true"]), 409)
         assert (await a.exec("read", ["cat", "file"])).stdout == "turn\n"
         assert (await b.exec("private", ["test", "!", "-e", "file"])).exit_code == 0
+        data = bytes(range(256)) * 192
+        await b.write_file("upload", "sample.bin", data)
+        assert await b.read_file("download", "sample.bin") == data
+        await b.exec("change", ["sh", "-c", "echo changed > sample.bin"])
+        await b.write_file("upload", "sample.bin", data)
+        assert await b.read_file("fresh", "sample.bin") == b"changed\n"
+        assert await b.read_file("download", "sample.bin") == data
+        await conflict(b.write_file("upload", "sample.bin", b"other"), 409)
+        await conflict(b.read_file("bad-path", "../sample.bin"), 400)
+        await b.exec("symlink", ["ln", "-s", "/etc", "outside"])
+        try:
+            await b.read_file("linked", "outside/passwd")
+        except KnightError:
+            pass
+        else:
+            raise AssertionError("followed symlink outside workspace")
         if args.seed:
             assert (await b.exec("seed", ["cat", args.seed])).exit_code == 0
         clipped = await b.exec("bounded", ["python3", "-c", "print('x'*100000)"])
@@ -86,6 +153,7 @@ async def exercise(args, directory):
         # One sandbox stays busy while another finishes a step; teardown has its own slot.
         op = await running(a, "slow")
         slow = client.operation(op["id"])
+        await conflict(slow.record_verdict("student_failure"), 409)
         waiter = asyncio.create_task(slow.result())
         await asyncio.sleep(0.05)
         waiter.cancel()
@@ -124,11 +192,18 @@ async def exercise(args, directory):
         await proc.wait()
         await start()
         assert (await client._request("GET", "/operations/" + op["id"]))["state"] == "unknown"
+        assert (await client.operation(op["id"]).inspect())["reason_code"] == "daemon_restarted"
+        recovered = client.operation(op["id"])
+        assert await recovered.verdict() == {"source": "runtime", "outcome": "infrastructure_failure",
+                                             "reason": "daemon_restarted"}
+        await conflict(recovered.record_verdict("student_failure"), 409)
         archived = Sandbox(client, a.id)
         history = [s async for s in archived.history(page_size=1)]
         assert [(s["step_id"], s["state"]) for s in history] == [
             ("edit", "exited"), ("read", "exited"), ("slow", "unknown")], history
         assert history[0]["id"] == edit.id
+        assert history[0]["verdict"] == grade and history[-1]["verdict"] is None
+        assert await client.operation(edit.id).record_verdict("student_failure", reason=grade["reason"]) == grade
         assert [s async for s in archived.history(after=edit.id)] == history[1:]
         assert await client.operation(edit.id).result() == result
         await conflict(client._request("GET", archived.path + "/steps?after=" + op["id"]), 400)
@@ -156,6 +231,9 @@ async def exercise(args, directory):
         try:
             await c.exec("deadline", ["sleep", "60"], timeout=1)
         except InfrastructureError as exc:
+            assert exc.record["reason_code"] == "deadline_exceeded", exc.record
+            assert exc.record["deadline_origin"] in ("host", "guest"), exc.record
+            assert exc.verdict is None
             assert exc.record["state"] == "unknown"
         else:
             raise AssertionError("expected timeout retirement")
@@ -169,7 +247,7 @@ async def exercise(args, directory):
         assert closed["error"] == "sandbox TTL expired", closed
         assert (await client._request("POST", "/sandboxes", spec))["state"] == "closed"
         # Two independent trainers contend for the same two slots.
-        peer = Client(client.url)
+        peer = Client(client.url, transport=args.transport)
         async def sample(trainer, i):
             async with trainer.attempt(template, f"burst-{i}", ttl=120, capacity_timeout=60) as box:
                 boxes.append(box.id)
@@ -200,6 +278,7 @@ async def exercise(args, directory):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
+    parser.add_argument("--transport", choices=("stdlib", "native"), default="stdlib")
     parser.add_argument("--binary", default=str(ROOT / "target/debug/knight"))
     parser.add_argument("--image", default="python:3.12-slim")
     parser.add_argument("--config", help="use this configured backend, including a KVM host")

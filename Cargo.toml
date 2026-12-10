@@ -1,6 +1,6 @@
 [package]
 name = "knight"
-version = "0.0.1"
+version = "0.0.2"
 edition = "2024"
 default-run = "knight"
 rust-version = "1.95"
@@ -13,10 +13,11 @@ keywords = ["sandbox", "machine-learning", "rollouts"]
 categories = ["command-line-utilities", "virtualization"]
 include = [
     "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE", "/src/**/*.rs", "/tests/queue.rs",
-    "/guest/agent.py", "/guest/knight-agent.service", "/python/knight.py", "/python/pyproject.toml",
+    "/guest/agent.py", "/guest/workspace.py", "/guest/knight-agent.service", "/python/knight.py", "/python/pyproject.toml",
 ]
 
 [dependencies]
+base64 = "0.22"
 libc = "0.2"
 axum = "0.8"
 rusqlite = { version = "0.37", features = ["bundled"] }

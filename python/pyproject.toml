@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "knight-rollouts"
-version = "0.0.1"
+version = "0.0.2"
 description = "Async client for the Knight rollout sandbox service"
 requires-python = ">=3.10"
 

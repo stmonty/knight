@@ -115,7 +115,7 @@ fn protocol_reports_errors_without_continuing_boot() {
         .unwrap();
     });
     let error = configure(&socket, &profile(), Path::new("/rootfs"), || Ok(())).unwrap_err();
-    assert!(error.contains("400") && error.contains("invalid memory size"));
+    assert!(error.to_string().contains("400") && error.to_string().contains("invalid memory size"));
     server.join().unwrap();
 }
 
@@ -134,6 +134,7 @@ fn protocol_rejects_oversized_response_before_allocating_it() {
     assert!(
         api(&socket, "GET", "/", None)
             .unwrap_err()
+            .to_string()
             .contains("64 KiB")
     );
     server.join().unwrap();
@@ -143,7 +144,7 @@ fn protocol_rejects_oversized_response_before_allocating_it() {
 fn process_with_wrong_socket_identity_is_never_signalled() {
     let fixture = Fixture::new();
     let err = terminate_owned(std::process::id(), &fixture.0.join("foreign.sock")).unwrap_err();
-    assert!(err.contains("identity changed"));
+    assert!(err.to_string().contains("identity changed"));
 }
 
 #[test]
@@ -170,6 +171,11 @@ fn changed_profile_cannot_adopt_existing_environment_and_foreign_owner_cannot_de
             profile: "test".into(),
         },
         expires_at_ms: 60_000,
+        admitted_at_ms: None,
+        ready_at_ms: None,
+        reason_code: None,
+        deadline_origin: None,
+        verdict: None,
         state: crate::sandbox::model::State::Pending,
         incarnation: None,
         error: None,
@@ -186,6 +192,7 @@ fn changed_profile_cannot_adopt_existing_environment_and_foreign_owner_cannot_de
         backend
             .delete(&s)
             .unwrap_err()
+            .to_string()
             .contains("ownership mismatch")
     );
     assert!(dir.exists());
@@ -228,6 +235,11 @@ fn ambiguous_start_with_missing_process_never_respawns() {
             profile: "test".into(),
         },
         expires_at_ms: 60_000,
+        admitted_at_ms: None,
+        ready_at_ms: None,
+        reason_code: None,
+        deadline_origin: None,
+        verdict: None,
         state: crate::sandbox::model::State::Pending,
         incarnation: None,
         error: None,
@@ -240,6 +252,7 @@ fn ambiguous_start_with_missing_process_never_respawns() {
             backend
                 .ensure_running(&sandbox)
                 .unwrap_err()
+                .to_string()
                 .contains("execution was lost")
         );
     }
@@ -265,7 +278,7 @@ fn failure_to_persist_start_intent_prevents_start_command() {
         Err("disk full".into())
     })
     .unwrap_err();
-    assert_eq!(err, "disk full");
+    assert_eq!(err.to_string(), "disk full");
     server.join().unwrap();
 }
 

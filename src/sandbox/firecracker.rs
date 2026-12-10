@@ -2,8 +2,7 @@
 //! Runtime process identity is the private, per-sandbox API socket argument.
 use super::{
     model::{Execute, Output, Sandbox, Template},
-    runtime::{Runtime, WIRE_LIMIT, decode},
-    store::Result,
+    runtime::{Runtime, RuntimeError, RuntimeResult as Result, WIRE_LIMIT, decode},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -92,8 +91,15 @@ impl Firecracker {
         validate_artifact(&profile.rootfs)?;
         kvm_preflight()
     }
-    pub fn profiles(&self) -> Vec<String> {
-        self.config.profiles.keys().cloned().collect()
+    pub(super) fn validate_profile(backend: Option<&Self>, profile: &str) -> Result<()> {
+        if backend.is_some_and(|fc| fc.config.profiles.contains_key(profile)) {
+            return Ok(());
+        }
+        Err(format!("missing Firecracker profile {profile}").into())
+    }
+
+    pub(super) fn capabilities(backend: Option<&Self>) -> Value {
+        json!({"guest_exec":true,"configured":backend.is_some(),"kvm_accessible":kvm_preflight().is_ok(),"experimental":true})
     }
     fn directory(&self, s: &Sandbox) -> Result<PathBuf> {
         if s.id.len() != 32 || !s.id.bytes().all(|c| c.is_ascii_hexdigit()) {
@@ -178,7 +184,7 @@ fn validate_artifact(path: &Path) -> Result<()> {
         .map_err(|e| format!("{}: {e}", path.display()))?
         .is_file()
     {
-        return Err(format!("{} must be a regular file", path.display()));
+        return Err(format!("{} must be a regular file", path.display()).into());
     }
     File::open(path).map_err(error)?;
     Ok(())
@@ -196,9 +202,7 @@ pub fn kvm_preflight() -> Result<()> {
     // KVM_GET_API_VERSION only queries the API; it does not create a VM.
     let version = unsafe { libc::ioctl(kvm.as_raw_fd(), 0xAE00) };
     if version != 12 {
-        return Err(format!(
-            "unsupported KVM API version {version}, expected 12"
-        ));
+        return Err(format!("unsupported KVM API version {version}, expected 12").into());
     }
     Ok(())
 }
@@ -269,7 +273,7 @@ impl Runtime for Firecracker {
             );
         }
         if state["state"] != "Not started" {
-            return Err(format!("unexpected Firecracker state: {state}"));
+            return Err(format!("unexpected Firecracker state: {state}").into());
         }
         configure(&socket, &owner.profile, &dir.join("rootfs.ext4"), || {
             atomic_write(
@@ -306,7 +310,9 @@ impl Runtime for Firecracker {
         let deadline = Instant::now() + Duration::from_secs(3);
         while !matching_processes(&socket)?.is_empty() {
             if Instant::now() >= deadline {
-                return Err("microVM process has not exited; deletion not confirmed".into());
+                return Err(RuntimeError::host_deadline(
+                    "microVM process has not exited; deletion not confirmed",
+                ));
             }
             thread::sleep(Duration::from_millis(25));
         }
@@ -323,12 +329,23 @@ impl Runtime for Firecracker {
     }
 }
 
+fn guest_io_error(e: std::io::Error) -> RuntimeError {
+    match e.kind() {
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => {
+            RuntimeError::host_deadline(format!("guest transport: {e}"))
+        }
+        _ => error(e),
+    }
+}
+
 // Firecracker acknowledges CONNECT before the guest's newline-delimited JSON.
 fn guest_request(dir: &Path, request: Value, timeout: Duration) -> Result<Vec<u8>> {
     use std::io::{BufRead, BufReader};
     let deadline = Instant::now() + timeout;
-    let stream = UnixStream::connect(dir.join("guest.sock")).map_err(error)?;
-    stream.set_write_timeout(Some(timeout)).map_err(error)?;
+    let stream = UnixStream::connect(dir.join("guest.sock")).map_err(guest_io_error)?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(guest_io_error)?;
     let mut reader = BufReader::new(stream);
     fn line(
         reader: &mut BufReader<UnixStream>,
@@ -340,12 +357,12 @@ fn guest_request(dir: &Path, request: Value, timeout: Duration) -> Result<Vec<u8
             let remaining = deadline
                 .checked_duration_since(Instant::now())
                 .filter(|t| !t.is_zero())
-                .ok_or("guest deadline exceeded")?;
+                .ok_or_else(|| RuntimeError::host_deadline("guest response deadline exceeded"))?;
             reader
                 .get_ref()
                 .set_read_timeout(Some(remaining))
-                .map_err(error)?;
-            let chunk = reader.fill_buf().map_err(error)?;
+                .map_err(guest_io_error)?;
+            let chunk = reader.fill_buf().map_err(guest_io_error)?;
             if chunk.is_empty() {
                 return Err("guest disconnected before response".into());
             }
@@ -364,12 +381,12 @@ fn guest_request(dir: &Path, request: Value, timeout: Duration) -> Result<Vec<u8
     reader
         .get_mut()
         .write_all(b"CONNECT 7401\n")
-        .map_err(error)?;
+        .map_err(guest_io_error)?;
     let ack = line(&mut reader, deadline, 64)?;
     if !ack.starts_with(b"OK ") {
         return Err("guest vsock listener unavailable".into());
     }
-    writeln!(reader.get_mut(), "{request}").map_err(error)?;
+    writeln!(reader.get_mut(), "{request}").map_err(guest_io_error)?;
     line(&mut reader, deadline, WIRE_LIMIT)
 }
 
@@ -381,7 +398,9 @@ fn guest_ready(dir: &Path) -> Result<()> {
         match result {
             Ok(v) if v == json!({"ready":true}) => return Ok(()),
             error if Instant::now() >= deadline => {
-                return Err(format!("guest readiness deadline exceeded: {error:?}"));
+                return Err(RuntimeError::host_deadline(format!(
+                    "guest readiness deadline exceeded: {error:?}"
+                )));
             }
             _ => thread::sleep(Duration::from_millis(100)),
         }
@@ -401,7 +420,7 @@ fn owns_process(pid: u32, socket: &Path) -> Result<bool> {
     let cmdline = match fs::read(format!("/proc/{pid}/cmdline")) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(format!("cannot establish process {pid} ownership: {e}")),
+        Err(e) => return Err(format!("cannot establish process {pid} ownership: {e}").into()),
     };
     let args: Vec<&[u8]> = cmdline.split(|byte| *byte == 0).collect();
     Ok(args
@@ -433,7 +452,7 @@ fn terminate_owned(pid: u32, socket: &Path) -> Result<()> {
         if e.raw_os_error() == Some(libc::ESRCH) {
             return Ok(());
         }
-        return Err(format!("pidfd_open requires Linux 5.3+: {e}"));
+        return Err(format!("pidfd_open requires Linux 5.3+: {e}").into());
     }
     let fd = unsafe { OwnedFd::from_raw_fd(raw as i32) };
     if !owns_process(pid, socket)? {
@@ -545,7 +564,8 @@ fn api(socket: &Path, method: &str, path: &str, body: Option<Value>) -> Result<V
         return Err(format!(
             "Firecracker HTTP {status}: {}",
             String::from_utf8_lossy(&body)
-        ));
+        )
+        .into());
     }
     if body.is_empty() {
         Ok(Value::Null)
@@ -553,8 +573,8 @@ fn api(socket: &Path, method: &str, path: &str, body: Option<Value>) -> Result<V
         serde_json::from_slice(&body).map_err(error)
     }
 }
-fn error(e: impl std::fmt::Display) -> String {
-    e.to_string()
+fn error(e: impl std::fmt::Display) -> RuntimeError {
+    e.to_string().into()
 }
 
 #[cfg(test)]

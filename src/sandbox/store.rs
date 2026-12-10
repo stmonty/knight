@@ -1,5 +1,9 @@
 //! A daemon holds the exclusive database lock. Runtime calls never hold this mutex.
-use super::model::*;
+use super::{
+    Error,
+    model::*,
+    runtime::{RuntimeErrorKind, RuntimeResult},
+};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::de::DeserializeOwned;
 use std::{
@@ -9,7 +13,7 @@ use std::{
 };
 use tokio::sync::{Notify, watch};
 
-pub type Result<T> = std::result::Result<T, String>;
+pub use super::Result;
 pub fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -27,8 +31,8 @@ pub struct Store {
     readers: HashMap<String, watch::Sender<()>>,
 }
 
-fn err(e: impl std::fmt::Display) -> String {
-    e.to_string()
+fn err(e: impl std::fmt::Display) -> Error {
+    Error::Internal(e.to_string())
 }
 
 fn read<T: DeserializeOwned>(
@@ -54,6 +58,9 @@ fn list<T: DeserializeOwned>(
         .map(|row| serde_json::from_str(&row.map_err(err)?).map_err(err))
         .collect()
 }
+fn load_sandbox(db: &Connection, id: &str) -> Result<Sandbox> {
+    read(db, "SELECT body FROM rollout_boxes WHERE id=?", [id])?.ok_or(Error::NotFound)
+}
 fn save_box(db: &Connection, s: &Sandbox) -> Result<()> {
     db.execute(
         "UPDATE rollout_boxes SET body=? WHERE id=?",
@@ -70,17 +77,53 @@ fn save_step(db: &Connection, op: &Operation) -> Result<()> {
     .map_err(err)?;
     Ok(())
 }
-fn retire(db: &Connection, s: &mut Sandbox, reason: Option<String>) -> Result<()> {
-    if s.state == State::Closed {
+enum Retirement {
+    TrainerClosed,
+    TtlExpired,
+    BootFailed,
+    DaemonRestarted,
+    Execution(RuntimeErrorKind),
+}
+
+fn retire(
+    db: &Connection,
+    s: &mut Sandbox,
+    reason: Option<String>,
+    cause: Retirement,
+) -> Result<()> {
+    if matches!(s.state, State::Closing | State::Closed) {
         return Ok(());
     }
+    let (code, origin, infrastructure_failure) = match cause {
+        Retirement::TrainerClosed => ("trainer_closed", None, false),
+        Retirement::TtlExpired => ("ttl_expired", None, false),
+        Retirement::BootFailed => ("boot_failed", None, true),
+        Retirement::DaemonRestarted => ("daemon_restarted", None, true),
+        Retirement::Execution(RuntimeErrorKind::Failure) => ("runtime_error", None, true),
+        Retirement::Execution(RuntimeErrorKind::GuestDeadline) => {
+            ("deadline_exceeded", Some(DeadlineOrigin::Guest), false)
+        }
+        Retirement::Execution(RuntimeErrorKind::HostDeadline) => {
+            ("deadline_exceeded", Some(DeadlineOrigin::Host), false)
+        }
+    };
+    s.deadline_origin = origin;
     s.state = State::Closing;
+    s.reason_code = Some(code.into());
     if reason.is_some() {
         s.error = reason;
     }
+    s.verdict = infrastructure_failure.then(|| Verdict {
+        outcome: GradeOutcome::InfrastructureFailure,
+        source: VerdictSource::Runtime,
+        reason: Some(code.into()),
+    });
     save_box(db, s)?;
-    db.execute("UPDATE rollout_steps SET body=json_set(body,'$.state',CASE WHEN state='running' THEN 'unknown' ELSE 'cancelled' END,'$.error',?)
-        WHERE sandbox_id=? AND state IN ('pending','running')",params![s.error.as_deref().unwrap_or("sandbox closed by trainer"), s.id]).map_err(err)?;
+    db.execute("UPDATE rollout_steps SET body=json_set(body,'$.state',CASE WHEN state='running' THEN 'unknown' ELSE 'cancelled' END,
+            '$.error',?,'$.finished_at_ms',?,'$.reason_code',?,'$.deadline_origin',json(?),'$.verdict',json(?))
+        WHERE sandbox_id=? AND state IN ('pending','running')",
+        params![s.error.as_deref().unwrap_or("sandbox closed by trainer"), now(), code, serde_json::to_string(&origin).map_err(err)?,
+            serde_json::to_string(&s.verdict).map_err(err)?, s.id]).map_err(err)?;
     Ok(())
 }
 
@@ -90,6 +133,7 @@ impl Store {
         db.busy_timeout(std::time::Duration::from_secs(5))
             .map_err(err)?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+        CREATE TABLE IF NOT EXISTS rollout_cancelled_attempts (attempt TEXT PRIMARY KEY, spec TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS rollout_boxes (
             id TEXT PRIMARY KEY, attempt TEXT NOT NULL UNIQUE, body TEXT NOT NULL,
             state TEXT AS (json_extract(body,'$.state')), expiry INTEGER AS (json_extract(body,'$.expires_at_ms')));
@@ -98,8 +142,16 @@ impl Store {
             id TEXT PRIMARY KEY, sandbox_id TEXT NOT NULL, step TEXT NOT NULL, body TEXT NOT NULL,
             state TEXT AS (json_extract(body,'$.state')), UNIQUE(sandbox_id,step));
         CREATE UNIQUE INDEX IF NOT EXISTS rollout_one_step ON rollout_steps(sandbox_id) WHERE state IN ('pending','running');
+        CREATE INDEX IF NOT EXISTS rollout_output_age ON rollout_steps(
+            coalesce(json_extract(body,'$.finished_at_ms'), json_extract(body,'$.retain_from_ms')))
+            WHERE state='exited' AND json_extract(body,'$.output_expired') IS NULL;
         CREATE INDEX IF NOT EXISTS rollout_step_work ON rollout_steps(state);
         CREATE INDEX IF NOT EXISTS rollout_step_history ON rollout_steps(sandbox_id);").map_err(err)?;
+        // Legacy results have no completion timestamp. Start their retention clock on upgrade.
+        db.execute("UPDATE rollout_steps SET body=json_set(body,'$.retain_from_ms',?)
+            WHERE state='exited' AND json_extract(body,'$.output_expired') IS NULL AND
+            coalesce(json_extract(body,'$.finished_at_ms'),json_extract(body,'$.retain_from_ms')) IS NULL",
+            [now()]).map_err(err)?;
         Ok(Self {
             db,
             capacity,
@@ -130,16 +182,79 @@ impl Store {
     }
     pub fn existing(&mut self, spec: &Create) -> Result<Option<Sandbox>> {
         spec.validate()?;
+        if self
+            .db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM rollout_cancelled_attempts WHERE attempt=?)",
+                [&spec.attempt_id],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(err)?
+        {
+            return Err(Error::Conflict(
+                "attempt was cancelled before admission".into(),
+            ));
+        }
         let old: Option<Sandbox> = read(
             &self.db,
             "SELECT body FROM rollout_boxes WHERE attempt=?",
             [&spec.attempt_id],
         )?;
         if old.as_ref().is_some_and(|s| &s.spec != spec) {
-            return Err("conflict: attempt_id already has a different specification".into());
+            return Err(Error::Conflict(
+                "attempt_id already has a different specification".into(),
+            ));
         }
         old.map(|s| self.expire(s)).transpose()
     }
+    pub fn by_attempt(&mut self, attempt: &str) -> Result<Sandbox> {
+        let s = read(
+            &self.db,
+            "SELECT body FROM rollout_boxes WHERE attempt=?",
+            [attempt],
+        )?
+        .ok_or(Error::NotFound)?;
+        self.expire(s)
+    }
+
+    pub fn cancel_attempt(&mut self, spec: &Create) -> Result<Option<Sandbox>> {
+        spec.validate()?;
+        if let Some(s) = read::<Sandbox>(
+            &self.db,
+            "SELECT body FROM rollout_boxes WHERE attempt=?",
+            [&spec.attempt_id],
+        )? {
+            if s.spec != *spec {
+                return Err(Error::Conflict("attempt specification differs".into()));
+            }
+            return self.close(&s.id, None).map(Some);
+        }
+        let saved: Option<Create> = read(
+            &self.db,
+            "SELECT spec FROM rollout_cancelled_attempts WHERE attempt=?",
+            [&spec.attempt_id],
+        )?;
+        if saved.as_ref().is_some_and(|s| s != spec) {
+            return Err(Error::Conflict("attempt specification differs".into()));
+        }
+        self.db
+            .execute(
+                "INSERT OR IGNORE INTO rollout_cancelled_attempts VALUES(?,?)",
+                params![spec.attempt_id, serde_json::to_string(spec).map_err(err)?],
+            )
+            .map_err(err)?;
+        Ok(None)
+    }
+
+    pub fn prune_outputs(&self, cutoff: i64) -> Result<usize> {
+        self.db.execute("UPDATE rollout_steps SET body=json_set(
+            json_remove(body,'$.stdout','$.stderr'),'$.output_expired',json('true'))
+            WHERE rowid IN (SELECT rowid FROM rollout_steps WHERE state='exited'
+            AND json_extract(body,'$.output_expired') IS NULL AND
+            coalesce(json_extract(body,'$.finished_at_ms'),json_extract(body,'$.retain_from_ms')) <= ?
+            LIMIT 128)", [cutoff]).map_err(err)
+    }
+
     pub fn capacity(&self) -> Result<Capacity> {
         let (pending, ready, closing): (usize, usize, usize) = self
             .db
@@ -165,11 +280,17 @@ impl Store {
             return Ok(s);
         }
         if self.capacity()?.available == 0 {
-            return Err("capacity: all sandbox slots are occupied".into());
+            return Err(Error::Capacity("all sandbox slots are occupied".into()));
         }
+        let admitted = now();
         let s = Sandbox {
             id: self.id()?,
-            expires_at_ms: now() + i64::from(spec.ttl) * 1000,
+            admitted_at_ms: Some(admitted),
+            ready_at_ms: None,
+            reason_code: None,
+            deadline_origin: None,
+            verdict: None,
+            expires_at_ms: admitted + i64::from(spec.ttl) * 1000,
             incarnation: None,
             spec,
             runtime,
@@ -190,11 +311,15 @@ impl Store {
         Ok(s)
     }
     pub fn sandbox(&self, id: &str) -> Result<Sandbox> {
-        read(&self.db, "SELECT body FROM rollout_boxes WHERE id=?", [id])?.ok_or("not found".into())
+        load_sandbox(&self.db, id)
     }
     fn expire(&mut self, s: Sandbox) -> Result<Sandbox> {
         if matches!(s.state, State::Ready | State::Pending) && s.expires_at_ms <= now() {
-            return self.close(&s.id, Some("sandbox TTL expired".into()));
+            return self.retire_box(
+                &s.id,
+                Some("sandbox TTL expired".into()),
+                Retirement::TtlExpired,
+            );
         }
         Ok(s)
     }
@@ -203,11 +328,62 @@ impl Store {
         self.expire(s)
     }
     pub fn operation(&self, id: &str) -> Result<Operation> {
-        read(&self.db, "SELECT body FROM rollout_steps WHERE id=?", [id])?.ok_or("not found".into())
+        let op: Operation = read(&self.db, "SELECT body FROM rollout_steps WHERE id=?", [id])?
+            .ok_or(Error::NotFound)?;
+        if op.expired {
+            return Err(Error::Gone("operation output expired".into()));
+        }
+        Ok(op)
+    }
+    pub fn verdict(&self, id: &str) -> Result<Option<Verdict>> {
+        read(
+            &self.db,
+            "SELECT coalesce(json_extract(body,'$.verdict'),'null') FROM rollout_steps WHERE id=?",
+            [id],
+        )?
+        .ok_or(Error::NotFound)
+    }
+
+    pub fn record_verdict(&self, id: &str, grade: Grade) -> Result<Verdict> {
+        if grade.reason.as_ref().is_some_and(|text| text.len() > 1024) {
+            return Err(Error::Invalid("verdict reason exceeds 1024 bytes".into()));
+        }
+        let verdict = Verdict {
+            outcome: grade.outcome,
+            source: VerdictSource::Trainer,
+            reason: grade.reason,
+        };
+        // Only update the verdict. An old or pruned record must keep its original
+        // execution metadata, including an absent output payload.
+        let changed = self
+            .db
+            .execute(
+                "UPDATE rollout_steps SET body=json_set(body,'$.verdict',json(?))
+             WHERE id=? AND state='exited' AND json_extract(body,'$.spec.file') IS NULL
+             AND json_extract(body,'$.verdict') IS NULL",
+                params![serde_json::to_string(&verdict).map_err(err)?, id],
+            )
+            .map_err(err)?;
+        if changed == 0 {
+            match self.verdict(id)? {
+                Some(saved) if saved == verdict => return Ok(saved),
+                Some(_) => {
+                    return Err(Error::Conflict(
+                        "operation already has a different verdict".into(),
+                    ));
+                }
+                None => {
+                    return Err(Error::Conflict(
+                        "only an exited command can receive a grade".into(),
+                    ));
+                }
+            }
+        }
+        Ok(verdict)
     }
     pub fn history(&self, id: &str, after: Option<&str>, limit: usize) -> Result<StepHistory> {
         if !(1..=100).contains(&limit) {
-            return Err("invalid: limit must be 1..100".into());
+            return Err(Error::Invalid("limit must be 1..100".into()));
         }
         self.sandbox(id)?;
         // The public cursor is a stable operation ID. Resolve its current rowid
@@ -222,12 +398,12 @@ impl Store {
                 )
                 .optional()
                 .map_err(err)?
-                .ok_or("invalid: unknown history cursor for sandbox")?,
+                .ok_or_else(|| Error::Invalid("unknown history cursor for sandbox".into()))?,
             None => 0,
         };
         let mut steps: Vec<StepSummary> = list(
             &self.db,
-            "SELECT json_object('id',id,'step_id',step,'state',state)
+            "SELECT json_object('id',id,'step_id',step,'state',state,'verdict',json_extract(body,'$.verdict'))
              FROM rollout_steps WHERE sandbox_id=? AND rowid>? ORDER BY rowid LIMIT ?",
             params![id, start, limit + 1],
         )?;
@@ -247,24 +423,36 @@ impl Store {
             params![id, spec.step_id],
         )? {
             return if old.spec == spec {
+                if old.expired {
+                    return Err(Error::Gone("operation output expired".into()));
+                }
                 Ok(old)
             } else {
-                Err("conflict: step_id already has a different specification".into())
+                Err(Error::Conflict(
+                    "step_id already has a different specification".into(),
+                ))
             };
         }
         let s = self.sandbox(id)?;
         if s.state != State::Ready || s.expires_at_ms <= now() {
-            return Err("conflict: sandbox is not ready".into());
+            return Err(Error::Conflict("sandbox is not ready".into()));
         }
         let busy:bool = self.db.query_row("SELECT EXISTS(SELECT 1 FROM rollout_steps WHERE sandbox_id=? AND state IN ('pending','running'))",[id],|r|r.get(0)).map_err(err)?;
         if busy {
-            return Err("conflict: a step is already active".into());
+            return Err(Error::Conflict("a step is already active".into()));
         }
         let op = Operation {
             id: self.id()?,
             sandbox_id: id.into(),
             spec,
             state: StepState::Pending,
+            submitted_at_ms: Some(now()),
+            started_at_ms: None,
+            finished_at_ms: None,
+            reason_code: None,
+            deadline_origin: None,
+            verdict: None,
+            expired: false,
             output: None,
             error: None,
         };
@@ -283,9 +471,17 @@ impl Store {
         Ok(op)
     }
     pub fn close(&mut self, id: &str, reason: Option<String>) -> Result<Sandbox> {
+        self.retire_box(id, reason, Retirement::TrainerClosed)
+    }
+    fn retire_box(
+        &mut self,
+        id: &str,
+        reason: Option<String>,
+        cause: Retirement,
+    ) -> Result<Sandbox> {
         let mut s = self.sandbox(id)?;
         let tx = self.db.transaction().map_err(err)?;
-        retire(&tx, &mut s, reason)?;
+        retire(&tx, &mut s, reason, cause)?;
         tx.commit().map_err(err)?;
         self.readers.remove(id);
         self.work_available.notify_one();
@@ -302,6 +498,7 @@ impl Store {
                 &tx,
                 &mut s,
                 Some("daemon restarted during execution".into()),
+                Retirement::DaemonRestarted,
             )?;
         }
         tx.execute(
@@ -318,7 +515,11 @@ impl Store {
             [now()],
         )?;
         for s in expired {
-            self.close(&s.id, Some("sandbox TTL expired".into()))?;
+            self.retire_box(
+                &s.id,
+                Some("sandbox TTL expired".into()),
+                Retirement::TtlExpired,
+            )?;
         }
         list(
             &self.db,
@@ -326,19 +527,20 @@ impl Store {
             [],
         )
     }
-    pub fn started(&mut self, id: &str, outcome: Result<String>) -> Result<()> {
+    pub fn started(&mut self, id: &str, outcome: RuntimeResult<String>) -> Result<()> {
         let mut s = self.inspect(id)?;
         if s.state != State::Pending {
             return Ok(());
         }
         match outcome {
             Err(e) => {
-                self.close(id, Some(e))?;
+                self.retire_box(id, Some(e.to_string()), Retirement::BootFailed)?;
                 return Ok(());
             }
             Ok(token) => s.incarnation = Some(token),
         }
         s.state = State::Ready;
+        s.ready_at_ms.get_or_insert_with(now);
         save_box(&self.db, &s)?;
         self.readers.remove(id);
         Ok(())
@@ -351,23 +553,26 @@ impl Store {
         self.readers.remove(id);
         Ok(())
     }
-    pub fn claim(&self, limit: usize) -> Result<Vec<(Sandbox, Operation)>> {
+    pub fn claim(&mut self, limit: usize) -> Result<Vec<(Sandbox, Operation)>> {
+        let tx = self.db.transaction().map_err(err)?;
         let pending = list::<Operation>(
-            &self.db,
+            &tx,
             "SELECT o.body FROM rollout_steps o JOIN rollout_boxes b ON b.id=o.sandbox_id
             WHERE o.state='pending' AND b.state='ready' AND b.expiry>? ORDER BY o.rowid LIMIT ?",
             params![now(), limit],
         )?;
         let mut work = Vec::new();
         for mut op in pending {
-            let s = self.sandbox(&op.sandbox_id)?;
+            let s = load_sandbox(&tx, &op.sandbox_id)?;
             op.state = StepState::Running;
-            save_step(&self.db, &op)?;
+            op.started_at_ms = Some(now());
+            save_step(&tx, &op)?;
             work.push((s, op));
         }
+        tx.commit().map_err(err)?;
         Ok(work)
     }
-    pub fn finish(&mut self, id: &str, result: Result<Output>) -> Result<()> {
+    pub fn finish(&mut self, id: &str, result: RuntimeResult<Output>) -> Result<()> {
         let mut op = self.operation(id)?;
         if op.state != StepState::Running || self.inspect(&op.sandbox_id)?.state != State::Ready {
             return Ok(());
@@ -375,12 +580,27 @@ impl Store {
         match result {
             Ok(output) => {
                 op.state = StepState::Exited;
+                op.reason_code = Some(
+                    if output.exit_code == 0 {
+                        "success"
+                    } else {
+                        "nonzero_exit"
+                    }
+                    .into(),
+                );
+                op.finished_at_ms = Some(now());
                 op.output = Some(output);
                 save_step(&self.db, &op)?;
                 self.readers.remove(&op.sandbox_id);
                 Ok(())
             }
-            Err(e) => self.close(&op.sandbox_id, Some(e)).map(|_| ()),
+            Err(e) => self
+                .retire_box(
+                    &op.sandbox_id,
+                    Some(e.to_string()),
+                    Retirement::Execution(e.kind),
+                )
+                .map(|_| ()),
         }
     }
 }
@@ -411,7 +631,101 @@ mod tests {
         Execute {
             step_id: "first".into(),
             argv: vec!["echo".into(), "action".into()],
+            file: None,
             timeout: 10,
+        }
+    }
+
+    #[test]
+    fn failed_second_claim_rolls_back_the_entire_batch() {
+        let mut db = Store::open(":memory:", 2).unwrap();
+        let first_box = ready(&mut db);
+        let second_box = db
+            .create(
+                Create {
+                    attempt_id: "another".into(),
+                    ..first_box.spec.clone()
+                },
+                first_box.runtime.clone(),
+            )
+            .unwrap();
+        db.started(&second_box.id, Ok("another-boot".into()))
+            .unwrap();
+        let first = db.execute(&first_box.id, step()).unwrap();
+        let second = db
+            .execute(
+                &second_box.id,
+                Execute {
+                    step_id: "second".into(),
+                    ..step()
+                },
+            )
+            .unwrap();
+        // RAISE(ABORT) only undoes the failing statement. The transaction must undo the first one.
+        db.db
+            .execute_batch(
+                "CREATE TEMP TRIGGER reject_second BEFORE UPDATE ON rollout_steps
+            WHEN OLD.step='second' BEGIN SELECT RAISE(ABORT, 'second claim failed'); END",
+            )
+            .unwrap();
+        let failure = db.claim(2).unwrap_err();
+        assert!(
+            matches!(failure, Error::Internal(message) if message.contains("second claim failed"))
+        );
+        for id in [&first.id, &second.id] {
+            let op = db.operation(id).unwrap();
+            assert_eq!(op.state, StepState::Pending);
+            assert!(op.started_at_ms.is_none() && op.verdict.is_none());
+        }
+        db.db.execute_batch("DROP TRIGGER reject_second").unwrap();
+        let claimed = db.claim(2).unwrap();
+        assert_eq!(
+            claimed.iter().map(|(_, op)| &op.id).collect::<Vec<_>>(),
+            [&first.id, &second.id]
+        );
+        assert!(db.claim(2).unwrap().is_empty());
+    }
+
+    #[test]
+    fn execution_classification_survives_context_and_ambiguous_text() {
+        use crate::sandbox::runtime::{RuntimeError, decode};
+        // Exactly the same display text must permit all three outcomes.
+        let detail = "command deadline exceeded";
+        let guest = decode::<Output>(
+            br#"{"reason_code":"deadline_exceeded","error":"command deadline exceeded"}"#,
+        )
+        .unwrap_err();
+        for (error, origin, code) in [
+            (guest, Some(DeadlineOrigin::Guest), "deadline_exceeded"),
+            (
+                RuntimeError::host_deadline(detail),
+                Some(DeadlineOrigin::Host),
+                "deadline_exceeded",
+            ),
+            (RuntimeError::from(detail), None, "runtime_error"),
+        ] {
+            let mut db = Store::open(":memory:", 1).unwrap();
+            let s = ready(&mut db);
+            let op = db.execute(&s.id, step()).unwrap();
+            db.claim(1).unwrap();
+            db.finish(&op.id, Err(error.context("dispatch"))).unwrap();
+            let op = db.operation(&op.id).unwrap();
+            let s = db.sandbox(&s.id).unwrap();
+            assert_eq!(
+                op.error.as_deref(),
+                Some("dispatch: command deadline exceeded")
+            );
+            assert_eq!(op.reason_code.as_deref(), Some(code));
+            assert_eq!(op.deadline_origin, origin);
+            assert_eq!(s.deadline_origin, origin);
+            assert_eq!(
+                op.verdict.as_ref().map(|v| v.outcome),
+                if origin.is_none() {
+                    Some(GradeOutcome::InfrastructureFailure)
+                } else {
+                    None
+                }
+            );
         }
     }
 
@@ -424,6 +738,8 @@ mod tests {
         db.finish(
             &first.id,
             Ok(Output {
+                guest_elapsed_ms: None,
+                docker_timing: None,
                 stdout: String::from("observation"),
                 stderr: String::new(),
                 exit_code: 0,
@@ -457,6 +773,114 @@ mod tests {
                 .steps
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn cancellation_wins_against_late_admission_and_checks_the_spec() {
+        let mut db = Store::open(":memory:", 1).unwrap();
+        let spec = Create {
+            attempt_id: "cancelled".into(),
+            template: "test".into(),
+            ttl: 60,
+        };
+        assert!(db.cancel_attempt(&spec).unwrap().is_none());
+        assert!(db.cancel_attempt(&spec).unwrap().is_none());
+        let rt = Template::Docker {
+            image: "fixture".into(),
+        };
+        assert!(matches!(
+            db.create(spec.clone(), rt),
+            Err(Error::Conflict(_))
+        ));
+        let different = Create { ttl: 61, ..spec };
+        assert!(matches!(
+            db.cancel_attempt(&different),
+            Err(Error::Conflict(_))
+        ));
+        assert_eq!(db.capacity().unwrap().available, 1);
+    }
+
+    #[test]
+    fn pruning_payload_preserves_history_and_retry_identity() {
+        let mut db = Store::open(":memory:", 1).unwrap();
+        let s = ready(&mut db);
+        let op = db.execute(&s.id, step()).unwrap();
+        db.claim(1).unwrap();
+        assert_eq!(db.prune_outputs(i64::MAX).unwrap(), 0);
+        db.finish(
+            &op.id,
+            Ok(Output {
+                guest_elapsed_ms: None,
+                docker_timing: None,
+                stdout: "saved".into(),
+                stderr: String::new(),
+                exit_code: 0,
+                stdout_truncated: false,
+                stderr_truncated: false,
+            }),
+        )
+        .unwrap();
+        let finished = db.operation(&op.id).unwrap().finished_at_ms.unwrap();
+        assert_eq!(db.prune_outputs(finished - 1).unwrap(), 0);
+        assert_eq!(db.prune_outputs(finished).unwrap(), 1);
+        assert_eq!(db.prune_outputs(finished).unwrap(), 0);
+        assert_eq!(db.verdict(&op.id).unwrap(), None);
+        let grade = Grade {
+            outcome: GradeOutcome::Passed,
+            reason: None,
+        };
+        let saved = db.record_verdict(&op.id, grade.clone()).unwrap();
+        assert_eq!(db.record_verdict(&op.id, grade).unwrap(), saved);
+        assert_eq!(
+            db.history(&s.id, None, 10).unwrap().steps[0].verdict,
+            Some(saved)
+        );
+        assert!(matches!(db.operation(&op.id), Err(Error::Gone(_))));
+        assert!(matches!(db.execute(&s.id, step()), Err(Error::Gone(_))));
+        assert!(matches!(
+            db.execute(
+                &s.id,
+                Execute {
+                    timeout: 11,
+                    ..step()
+                }
+            ),
+            Err(Error::Conflict(_))
+        ));
+        assert!(db.claim(1).unwrap().is_empty());
+        assert_eq!(db.history(&s.id, None, 10).unwrap().steps[0].id, op.id);
+    }
+
+    #[test]
+    fn legacy_results_are_readable_and_start_a_retention_clock_on_upgrade() {
+        let path = std::env::temp_dir().join(format!(
+            "knight-upgrade-{}-{}.sqlite",
+            std::process::id(),
+            now()
+        ));
+        let path = path.to_str().unwrap();
+        let mut db = Store::open(path, 1).unwrap();
+        let s = ready(&mut db);
+        let op = db.execute(&s.id, step()).unwrap();
+        db.db.execute("UPDATE rollout_steps SET body=? WHERE id=?", params![
+            serde_json::json!({
+                "id":op.id, "sandbox_id":s.id, "spec":{"step_id":"first","argv":["echo","action"],"timeout":10},
+                "state":"exited", "exit_code":0, "stdout":"legacy", "stderr":"",
+                "stdout_truncated":false, "stderr_truncated":false, "error":null
+            }).to_string(), op.id
+        ]).unwrap();
+        drop(db);
+        let upgrade = now();
+        let db = Store::open(path, 1).unwrap();
+        let original = db.execute(&s.id, step()).unwrap();
+        assert!(original.verdict.is_none());
+        assert!(original.finished_at_ms.is_none());
+        assert_eq!(original.output.unwrap().stdout, "legacy");
+        assert_eq!(db.prune_outputs(upgrade - 1).unwrap(), 0);
+        assert_eq!(db.prune_outputs(now()).unwrap(), 1);
+        assert!(matches!(db.operation(&op.id), Err(Error::Gone(_))));
+        drop(db);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -496,6 +920,8 @@ mod tests {
         db.finish(
             &op.id,
             Ok(Output {
+                guest_elapsed_ms: None,
+                docker_timing: None,
                 stdout: String::new(),
                 stderr: String::new(),
                 exit_code: 0,

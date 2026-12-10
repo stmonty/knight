@@ -1,0 +1,9 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "knight-native"
+version = "0.0.2"
+requires-python = ">=3.10"
+description = "Optional pooled HTTP transport for the Knight trainer client"

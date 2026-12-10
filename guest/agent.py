@@ -52,7 +52,13 @@ def run(request):
 
 def response(request):
     try:
-        return run(request)
+        start = time.monotonic()
+        result = run(request)
+        if "exit_code" in result:
+            result["guest_elapsed_ms"] = round(1000 * (time.monotonic() - start))
+        return result
+    except (TimeoutError, subprocess.TimeoutExpired) as exc:
+        return {"error": str(exc), "reason_code": "deadline_exceeded"}
     except Exception as exc:
         return {"error": str(exc)}
 

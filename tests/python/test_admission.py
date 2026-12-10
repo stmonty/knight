@@ -45,3 +45,24 @@ class AdmissionTests(unittest.IsolatedAsyncioTestCase):
             await client.create("template", "duplicate", capacity_timeout=1)
         self.assertEqual(caught.exception.status, 409)
         client.capacity.assert_not_awaited()
+
+    async def test_cancel_in_flight_create_retires_exact_spec(self):
+        client = Client()
+        sent = asyncio.Event()
+        closed = []
+
+        async def request(method, path, body=None):
+            if path == "/sandboxes":
+                sent.set()
+                await asyncio.Future()
+            self.assertEqual((method, path), ("POST", "/attempts/close"))
+            closed.append(body)
+            return None
+
+        client._request = request
+        task = asyncio.create_task(client.create("image", "key", 60))
+        await sent.wait()
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(closed, [{"template": "image", "attempt_id": "key", "ttl": 60}])

@@ -1,4 +1,5 @@
 use super::{
+    Error,
     model::*,
     runtime::Runtimes,
     service::Shared,
@@ -23,6 +24,11 @@ struct Wait {
 }
 
 #[derive(Deserialize)]
+struct AttemptQuery {
+    attempt_id: String,
+}
+
+#[derive(Deserialize)]
 struct HistoryQuery {
     after: Option<String>,
     limit: Option<usize>,
@@ -34,42 +40,43 @@ struct Api {
     runtimes: Arc<Runtimes>,
     capacity: usize,
 }
-struct Failure(String);
-impl IntoResponse for Failure {
+impl IntoResponse for Error {
     fn into_response(self) -> Response {
-        let status = match self.0.split(':').next() {
-            Some("not found") => StatusCode::NOT_FOUND,
-            Some("invalid") => StatusCode::BAD_REQUEST,
-            Some("capacity") => StatusCode::TOO_MANY_REQUESTS,
-            Some("unavailable") => StatusCode::SERVICE_UNAVAILABLE,
-            Some("conflict") => StatusCode::CONFLICT,
-            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        let status = match self {
+            Self::NotFound => StatusCode::NOT_FOUND,
+            Self::Gone(_) => StatusCode::GONE,
+            Self::Invalid(_) => StatusCode::BAD_REQUEST,
+            Self::Capacity(_) => StatusCode::TOO_MANY_REQUESTS,
+            Self::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Conflict(_) => StatusCode::CONFLICT,
+            Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
-        (status, Json(json!({"error":self.0}))).into_response()
+        (status, Json(json!({"error":self.to_string()}))).into_response()
     }
 }
 impl Api {
     async fn db<T: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Store) -> Result<T> + Send + 'static,
-    ) -> std::result::Result<T, Failure> {
+    ) -> Result<T> {
         let store = self.store.clone();
         tokio::task::spawn_blocking(move || {
-            let mut db = store.lock().map_err(|_| "store poisoned".to_string())?;
+            let mut db = store
+                .lock()
+                .map_err(|_| Error::Internal("store poisoned".into()))?;
             f(&mut db)
         })
         .await
-        .map_err(|e| Failure(e.to_string()))?
-        .map_err(Failure)
+        .map_err(|e| Error::Internal(e.to_string()))?
     }
     async fn read<T: Send + 'static>(
         &self,
         wait: Wait,
         load: impl Fn(&mut Store) -> Result<T> + Clone + Send + 'static,
         subscribe: fn(&mut Store, &T) -> Option<watch::Receiver<()>>,
-    ) -> std::result::Result<Json<T>, Failure> {
+    ) -> Result<Json<T>> {
         if wait.wait_ms > 3000 {
-            return Err(Failure("invalid: wait_ms must be 0..3000".into()));
+            return Err(Error::Invalid("wait_ms must be 0..3000".into()));
         }
         let first_read = load.clone();
         let (record, listener) = self
@@ -100,7 +107,10 @@ pub fn router(store: Shared, runtimes: Arc<Runtimes>, capacity: usize) -> Router
             get(|App(api): App<Api>| async move {
                 let mut value = api.runtimes.capabilities();
                 value["capacity"] = json!(api.capacity);
+                value["file_limit_bytes"] = json!(FILE_LIMIT);
+                value["attempt_cancellation"] = json!(true);
                 value["step_history"] = json!(true);
+                value["grading_verdicts"] = json!(true);
                 Json(value)
             }),
         )
@@ -115,6 +125,12 @@ pub fn router(store: Shared, runtimes: Arc<Runtimes>, capacity: usize) -> Router
                 .await
             }),
         )
+        .route("/attempts", get(|App(api): App<Api>, Query(key): Query<AttemptQuery>| async move {
+            api.db(move |db| db.by_attempt(&key.attempt_id)).await.map(Json)
+        }))
+        .route("/attempts/close", post(|App(api): App<Api>, Json(spec): Json<Create>| async move {
+            api.db(move |db| db.cancel_attempt(&spec)).await.map(Json)
+        }))
         .route(
             "/sandboxes",
             post(|App(api): App<Api>, Json(spec): Json<Create>| async move {
@@ -128,7 +144,7 @@ pub fn router(store: Shared, runtimes: Arc<Runtimes>, capacity: usize) -> Router
                         db.create(spec, template)
                     })
                     .await?;
-                Ok::<_, Failure>((StatusCode::ACCEPTED, Json(result)))
+                Ok::<_, Error>((StatusCode::ACCEPTED, Json(result)))
             }),
         )
         .route(
@@ -170,6 +186,14 @@ pub fn router(store: Shared, runtimes: Arc<Runtimes>, capacity: usize) -> Router
             }),
         )
         .route(
+            "/operations/{id}/verdict",
+            get(|App(api): App<Api>, Path(id): Path<String>| async move {
+                api.db(move |db| db.verdict(&id)).await.map(Json)
+            }).post(|App(api): App<Api>, Path(id): Path<String>, Json(grade): Json<Grade>| async move {
+                api.db(move |db| db.record_verdict(&id, grade)).await.map(Json)
+            }),
+        )
+        .route(
             "/operations/{id}",
             get(
                 |App(api): App<Api>, Path(id): Path<String>, Query(wait): Query<Wait>| async move {
@@ -191,4 +215,34 @@ pub fn router(store: Shared, runtimes: Arc<Runtimes>, capacity: usize) -> Router
             runtimes,
             capacity,
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_is_independent_of_diagnostic_text() {
+        let diagnostic = "conflict: upstream detail";
+        for (error, expected) in [
+            (
+                Error::Internal(diagnostic.into()),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+            (
+                Error::Unavailable(diagnostic.into()),
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (Error::Conflict(diagnostic.into()), StatusCode::CONFLICT),
+            (Error::Invalid(diagnostic.into()), StatusCode::BAD_REQUEST),
+            (Error::Gone(diagnostic.into()), StatusCode::GONE),
+            (
+                Error::Capacity(diagnostic.into()),
+                StatusCode::TOO_MANY_REQUESTS,
+            ),
+            (Error::NotFound, StatusCode::NOT_FOUND),
+        ] {
+            assert_eq!(error.into_response().status(), expected);
+        }
+    }
 }
